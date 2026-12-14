@@ -54,6 +54,11 @@ on:
         required: false
         default: 'ubuntu-latest'
         type: string
+      free_disk_space:
+        description: 'Reclaim disk space on ubuntu-latest (recommended for large workspaces like Zed)'
+        required: false
+        default: false
+        type: boolean
       tag_prefix:
         description: 'Prefix for the GitHub Release tag (tag = <tag_prefix><version>)'
         required: false
@@ -77,8 +82,18 @@ jobs:
   publish:
     name: Build, verify, and publish ${{ inputs.tag_prefix }}${{ inputs.version }}
     runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        if: inputs.free_disk_space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Install Rust toolchain (${{ inputs.rust_toolchain }})
         run: |
