@@ -1,0 +1,217 @@
+name: Publish WaOS .wapk
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Semver package version (e.g. 0.2.5). Stamped into manifest.toml and used in the release tag.'
+        required: true
+        type: string
+      build_command:
+        description: 'Shell command that compiles the wasm32-wasip3 component'
+        required: true
+        type: string
+      wasm_path:
+        description: 'Path to the compiled .wasm component relative to repo root'
+        required: true
+        type: string
+      bin_name:
+        description: 'Filename inside the .wapk bin/ directory (e.g. zed.wasm)'
+        required: true
+        type: string
+      manifest_path:
+        description: 'Path to manifest.toml relative to repo root'
+        required: false
+        default: 'waos/manifest.toml'
+        type: string
+      icon_path:
+        description: 'Optional path to icon PNG relative to repo root'
+        required: false
+        default: 'waos/icon.png'
+        type: string
+      env_script:
+        description: 'Optional shell script to source before build_command (receives WASI_SDK)'
+        required: false
+        default: ''
+        type: string
+      wasi_sdk:
+        description: 'Install and cache wasi-sdk 34 (automatically enabled if env_script is set)'
+        required: false
+        default: false
+        type: boolean
+      rust_toolchain:
+        description: 'Pinned Rust toolchain with wasm32-wasip3 target'
+        required: false
+        default: 'nightly-2026-11-15'
+        type: string
+      rust_cache_shared_key:
+        description: 'Shared key for Swatinem/rust-cache'
+        required: false
+        default: 'waos-wapk'
+        type: string
+      runs_on:
+        description: 'GitHub Actions runner label'
+        required: false
+        default: 'ubuntu-latest'
+        type: string
+      tag_prefix:
+        description: 'Prefix for the GitHub Release tag (tag = <tag_prefix><version>)'
+        required: false
+        default: 'waos-v'
+        type: string
+      title_prefix:
+        description: 'Release title prefix (title = "<title_prefix> <version>")'
+        required: false
+        default: ''
+        type: string
+      skip_release:
+        description: 'Build, pack, and link-verify only without creating a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Build, verify, and publish ${{ inputs.tag_prefix }}${{ inputs.version }}
+    runs-on: ${{ inputs.runs_on }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ inputs.rust_toolchain }})
+        run: |
+          rustup toolchain install "${{ inputs.rust_toolchain }}" --profile minimal --target wasm32-wasip3
+          rustup override set "${{ inputs.rust_toolchain }}"
+          rustc --version
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ inputs.rust_cache_shared_key }}
+
+      - name: Restore wasi-sdk 34 cache
+        if: inputs.wasi_sdk || inputs.env_script != ''
+        id: wasi-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/wasi-sdk
+          key: wasi-sdk-34.0-x86_64-linux
+
+      - name: Download wasi-sdk 34
+        if: (inputs.wasi_sdk || inputs.env_script != '') && steps.wasi-sdk.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            | tar -xz -C "$HOME"
+          mv "$HOME"/wasi-sdk-34.0-* "$HOME/wasi-sdk"
+
+      - name: Download latest WaOS Linux CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R waos-dev/waos -p "WaOS-*-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP"/WaOS-*-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/waos"
+          "$RUNNER_TEMP/waos" --help
+
+      - name: Build wasm32-wasip3 component
+        env:
+          WASI_SDK: /home/runner/wasi-sdk
+          ENV_SCRIPT: ${{ inputs.env_script }}
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ENV_SCRIPT" ]; then
+            # shellcheck source=/dev/null
+            . "$ENV_SCRIPT"
+          fi
+          bash -c "$BUILD_COMMAND"
+
+      - name: Pack .wapk, generate index.json, and verify host linking
+        env:
+          VERSION: ${{ inputs.version }}
+          WASM_PATH: ${{ inputs.wasm_path }}
+          BIN_NAME: ${{ inputs.bin_name }}
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+          ICON_PATH: ${{ inputs.icon_path }}
+        run: |
+          set -euo pipefail
+          WAOS_BIN="$RUNNER_TEMP/waos"
+          STAGE_DIR="$RUNNER_TEMP/wapk-stage"
+          OUT_DIR="$RUNNER_TEMP/wapk-out"
+          TEST_PKGS="$RUNNER_TEMP/wapk-test-pkgs"
+          rm -rf "$STAGE_DIR" "$OUT_DIR" "$TEST_PKGS"
+          mkdir -p "$STAGE_DIR/bin" "$OUT_DIR" "$TEST_PKGS"
+
+          cp "$WASM_PATH" "$STAGE_DIR/bin/$BIN_NAME"
+          # Stamp the requested version into manifest.toml.
+          python3 - "$MANIFEST_PATH" "$STAGE_DIR/manifest.toml" "$VERSION" <<'PY'
+          import re, sys
+          src, dst, version = sys.argv[1], sys.argv[2], sys.argv[3]
+          text = open(src, "r", encoding="utf-8").read()
+          updated, count = re.subn(
+              r'^version\s*=\s*"[^"]*"',
+              f'version = "{version}"',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit(f"expected one version = \"...\" line in {src}")
+          open(dst, "w", encoding="utf-8").write(updated)
+          PY
+
+          if [ -n "$ICON_PATH" ] && [ -f "$ICON_PATH" ]; then
+            mkdir -p "$STAGE_DIR/assets"
+            cp "$ICON_PATH" "$STAGE_DIR/assets/icon.png"
+          fi
+
+          PKG_ID="$(sed -n 's/^id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$STAGE_DIR/manifest.toml" | head -n 1)"
+          if [ -z "$PKG_ID" ]; then
+            echo "error: could not parse package id from $MANIFEST_PATH" >&2
+            exit 1
+          fi
+          WAPK_NAME="${PKG_ID//\//-}-${VERSION}.wapk"
+
+          "$WAOS_BIN" pack "$STAGE_DIR" -o "$OUT_DIR/$WAPK_NAME"
+          "$WAOS_BIN" repo index "$OUT_DIR"
+          cat "$OUT_DIR/index.json"
+
+          # Verify SHA-256 install and host WIT linking against the latest WaOS runtime.
+          "$WAOS_BIN" install "$PKG_ID" --source "$OUT_DIR" --packages "$TEST_PKGS"
+          installed="$TEST_PKGS/$PKG_ID/bin/$BIN_NAME"
+          if ! "$WAOS_BIN" run --verbose --packages "$TEST_PKGS" "$installed" -- --help \
+              </dev/null >/dev/null 2>"$STAGE_DIR/run.log"; then
+            if grep -q '^\[waos\] `.*` exited with code ' "$STAGE_DIR/run.log"; then
+              echo "Link probe passed (guest exited cleanly)."
+            elif grep -q '^presentation *= *"window"' "$STAGE_DIR/manifest.toml" &&
+                grep -q '^\[waos\] `.*` crashed:' "$STAGE_DIR/run.log"; then
+              echo "Link probe passed (window app linked; trapped on headless GPU request)."
+            else
+              cat "$STAGE_DIR/run.log" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Publish GitHub Release
+        if: "!inputs.skip_release"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag_prefix }}${{ inputs.version }}
+          TITLE_PREFIX: ${{ inputs.title_prefix }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          OUT_DIR="$RUNNER_TEMP/wapk-out"
+          assets=("$OUT_DIR"/*.wapk "$OUT_DIR"/*.png "$OUT_DIR"/index.json)
+          TITLE="${TITLE_PREFIX:+${TITLE_PREFIX} }${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "Built and verified for WaOS."
+          fi
